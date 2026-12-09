@@ -106,6 +106,11 @@ struct AP_State
     // Sets
     std::set<int64_t> all_items;
     std::set<int64_t> all_locations;
+    // Locations that exist in this slot's seed (checked + missing, from the Connected packet).
+    // all_locations comes from the data package and also lists locations an apworld left out
+    // of this seed; scouting those makes the server reject the whole LocationScouts request.
+    std::set<int64_t> slot_locations;
+    bool slot_locations_known = false;
 
     std::set<int64_t> queued_scout_locations;
     std::set<int64_t> removed_scout_locations;
@@ -189,6 +194,7 @@ void AP_Init(AP_State* state, const char* ip, const char* game, const char* play
     state->queue_all_locations = false;
     state->scout_queued_locations = false;
     state->scout_all_locations = false;
+    state->slot_locations_known = false;
     
     uint64_t milliseconds_since_epoch = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     state->rando = std::mt19937((uint32_t) milliseconds_since_epoch);
@@ -532,8 +538,13 @@ void AP_SetClientVersion(AP_State* state, AP_NetworkVersion* version) {
     state->client_version.build = version->build;
 }
 
+static const std::set<int64_t>& scoutable_locations(AP_State* state) {
+    return state->slot_locations_known ? state->slot_locations : state->all_locations;
+}
+
 bool AP_LocationExists(AP_State* state, int64_t location_idx) {
-    return state->all_locations.find(location_idx) != state->all_locations.end();
+    const std::set<int64_t>& locations = scoutable_locations(state);
+    return locations.find(location_idx) != locations.end();
 }
 
 void AP_SendItem(AP_State* state, int64_t location_idx) {
@@ -624,7 +635,7 @@ void AP_RemoveQueuedLocationScout(AP_State* state, int64_t location) {
 
 void AP_QueueLocationScoutsAll(AP_State* state) {
     if (state->datapkg_received) {
-        for (auto location : state->all_locations) {
+        for (auto location : scoutable_locations(state)) {
             state->queued_scout_locations.insert(location);
         }
         return;
@@ -644,7 +655,7 @@ void AP_SendQueuedLocationScouts(AP_State* state, int create_as_hint) {
 
 void AP_SendLocationScoutsAll(AP_State* state, int create_as_hint) {
     if (state->datapkg_received) {
-        AP_SendLocationScouts(state, state->all_locations, create_as_hint);
+        AP_SendLocationScouts(state, scoutable_locations(state), create_as_hint);
         return;
     }
     state->scout_all_locations_hint = create_as_hint;
@@ -1144,7 +1155,7 @@ void syncDataPkg(AP_State* state) {
         state->scout_queued_locations = false;
     }
     if (state->scout_all_locations) {
-        AP_SendLocationScouts(state, state->all_locations, state->scout_all_locations_hint);
+        AP_SendLocationScouts(state, scoutable_locations(state), state->scout_all_locations_hint);
         state->scout_all_locations = false;
     }
 }
@@ -1204,6 +1215,15 @@ bool parse_response(AP_State* state, std::string msg, std::string &request) {
                 (*state->resetItemValues)();
             }
 
+            // Before auth: AP_IsConnected() must not report true until this is filled.
+            state->slot_locations.clear();
+            for (const Json::Value& loc : root[i]["checked_locations"]) {
+                state->slot_locations.insert(loc.asInt64());
+            }
+            for (const Json::Value& loc : root[i]["missing_locations"]) {
+                state->slot_locations.insert(loc.asInt64());
+            }
+            state->slot_locations_known = true;
             state->auth = true;
             state->ssl_success = state->auth && state->isSSL;
             state->refused = false;
